@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Launch a Python strategy on this machine's native LEAN engine."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent
+LAUNCHER = ROOT / "Launcher/bin/Debug"
+PYTHON = ROOT / ".lean-python"
+DEFAULT_CREDENTIALS = Path.home() / ".config/lean-brokers.json"
+SCHWAB_KEYS = {
+    "QC_USER_ID": "job-user-id",
+    "QC_API_TOKEN": "api-access-token",
+    "QC_ORGANIZATION_ID": "job-organization-id",
+    "SCHWAB_APP_KEY": "charles-schwab-app-key",
+    "SCHWAB_APP_SECRET": "charles-schwab-secret",
+    "SCHWAB_ACCOUNT_NUMBER": "charles-schwab-account-number",
+    "SCHWAB_REDIRECT_URI": "charles-schwab-redirect-url",
+}
+
+
+def create_credentials(path):
+    template = ROOT / "Integrations/credentials.example.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        print(f"已有凭据文件：{path}")
+        return
+    with os.fdopen(fd, "wb") as file:
+        file.write(template.read_bytes())
+    print(f"请在本机填写凭据：{path}")
+
+
+def credentials(path, section, keys):
+    saved = {}
+    if path.exists():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))[section]
+        except KeyError:
+            pass
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"{path} 需要包含有效的 JSON 配置对象") from error
+        if not isinstance(saved, dict):
+            raise ValueError(f"{path} 中的 {section} 应为 JSON 对象")
+    values = {}
+    for key in keys:
+        value = os.environ.get(key, saved.get(key, ""))
+        if key == "QC_USER_ID" and type(value) is int:
+            value = str(value)
+        if isinstance(value, str) and value.strip():
+            values[key] = value.strip()
+    return values
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("broker", nargs="?", choices=("schwab", "longbridge"))
+    parser.add_argument("mode", nargs="?", choices=("paper", "live", "paper-local"))
+    parser.add_argument("strategy", nargs="?", type=Path, default=ROOT / "Integrations/QuoteMonitor.py")
+    parser.add_argument("--credentials", type=Path, default=DEFAULT_CREDENTIALS)
+    parser.add_argument("--init", action="store_true", help="创建本机凭据模板")
+    parser.add_argument("--check", action="store_true", help="离线检查插件、配置和凭据字段")
+    args = parser.parse_args()
+    path = args.credentials.expanduser()
+    if args.init:
+        create_credentials(path)
+        return
+    if not args.broker or not args.mode:
+        parser.error("例如：./trade longbridge paper [strategy.py]")
+
+    schwab = args.broker == "schwab"
+    if schwab and args.mode == "paper-local":
+        parser.error("Schwab 的本地模拟使用 ./trade schwab paper")
+    simulated = (schwab and args.mode == "paper") or args.mode == "paper-local"
+    account_mode = "live" if args.mode == "paper-local" else args.mode
+    section = "schwab" if schwab else f"longbridge-{account_mode}"
+    keys = SCHWAB_KEYS if schwab else [
+        f"LONGBRIDGE_{account_mode.upper()}_{suffix}" for suffix in ("APP_KEY", "APP_SECRET", "ACCESS_TOKEN")
+    ]
+    values = credentials(path, section, keys)
+    strategy = args.strategy.expanduser().resolve()
+    if strategy.suffix != ".py" or not strategy.is_file():
+        parser.error(f"找不到 Python 策略：{strategy}")
+    provider = "CharlesSchwabBrokerage" if schwab else "LongbridgeDataQueueHandler"
+    execution = "PaperBrokerage" if simulated else ("CharlesSchwabBrokerage" if schwab else "LongbridgeBrokerage")
+    print(f"{args.broker} {args.mode} | 行情 {provider} | 订单 {execution}", flush=True)
+
+    plugin = "CharlesSchwab" if schwab else "Longbridge"
+    files = [LAUNCHER / f"QuantConnect.Brokerages.{plugin}.dll",
+             LAUNCHER / "QuantConnect.Lean.Launcher.dll", ROOT / ".dotnet/dotnet", PYTHON / "bin/python"]
+    if not schwab:
+        files.append(LAUNCHER / "longbridge_feed.py")
+    for file in files:
+        if not file.is_file():
+            parser.error(f"缺少安装文件：{file}")
+    missing = [key for key in keys if key not in values]
+    if missing:
+        parser.error(f"请填写 {path} 的 {section}，或设置环境变量：" + ", ".join(missing))
+    if schwab and (not values["QC_USER_ID"].isascii() or not values["QC_USER_ID"].isdigit()
+                  or int(values["QC_USER_ID"]) <= 0):
+        parser.error("QC_USER_ID 应为正整数")
+    if args.check:
+        if not schwab:
+            sdk = subprocess.run([PYTHON / "bin/python", "-I", "-c",
+                                  "from longbridge.openapi import Config, QuoteContext"],
+                                 capture_output=True)
+            if sdk.returncode:
+                parser.error("无法载入 Longbridge Python SDK")
+        print("本地配置检查通过。账户授权需在连接券商时验证。")
+        return
+
+    profile_dir = ROOT / "trading" / f"{args.broker}-{args.mode}"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    result_dir = tempfile.mkdtemp(prefix=strategy.stem + "-", dir=profile_dir)
+    config = {
+        "live-mode": True,
+        "live-mode-brokerage": execution,
+        "data-queue-handler": [provider],
+        "setup-handler": "BrokerageSetupHandler",
+        "result-handler": "LiveTradingResultHandler",
+        "data-feed-handler": "LiveTradingDataFeed",
+        "real-time-handler": "LiveTradingRealTimeHandler",
+        "transaction-handler": "BacktestingTransactionHandler" if simulated else "BrokerageTransactionHandler",
+        "history-provider": ["SubscriptionDataReaderHistoryProvider"],
+        "algorithm-language": "Python",
+        "algorithm-type-name": strategy.stem,
+        "algorithm-location": str(strategy),
+        "algorithm-id": strategy.stem,
+        "data-folder": str(ROOT / "Data"),
+        "results-destination-folder": result_dir,
+        "object-store-root": str(profile_dir / "storage" / strategy.stem),
+        "close-automatically": True,
+        "parameters": {"broker": args.broker, "mode": args.mode},
+    }
+    credential_names = set(SCHWAB_KEYS) | {"SCHWAB_AUTHORIZATION_CODE"}
+    for mode_name in ("PAPER", "LIVE"):
+        for field in ("APP_KEY", "APP_SECRET", "ACCESS_TOKEN"):
+            credential_names.add(f"LONGBRIDGE_{mode_name}_{field}")
+    env = {key: value for key, value in os.environ.items() if key not in credential_names}
+    if schwab:
+        config.update({config_key: values[key] for key, config_key in SCHWAB_KEYS.items()})
+        config["charles-schwab-api-url"] = "https://api.schwabapi.com"
+        from Integrations.Schwab.authorize import get_authorization_code
+        code = os.environ.get("SCHWAB_AUTHORIZATION_CODE") or get_authorization_code(
+            values["SCHWAB_APP_KEY"], values["SCHWAB_REDIRECT_URI"]
+        )
+        config["charles-schwab-authorization-code-from-url"] = code
+        history = ("QuantConnect.Lean.Engine.HistoricalData.CharlesSchwabBrokerageHistoryProvider"
+                   if simulated else "BrokerageHistoryProvider")
+        config["history-provider"] = [history, "SubscriptionDataReaderHistoryProvider"]
+    else:
+        config["longbridge-mode"] = account_mode
+        config["longbridge-python"] = str(PYTHON / "bin/python")
+        env.update(values)
+    if simulated:
+        config["live-cash-balance"] = [{"currency": "USD", "amount": 100000}]
+
+    env["PYTHONNET_PYDLL"] = "/usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0"
+    env["PYTHONPATH"] = str(PYTHON / "lib/python3.12/site-packages")
+    # LEAN accepts a config filename. A Linux memory file keeps broker secrets out of
+    # both the process command line and the saved strategy results.
+    fd = os.memfd_create("lean-broker-config", flags=0)
+    with os.fdopen(fd, "w", closefd=False) as file:
+        json.dump(config, file)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.chdir(LAUNCHER)
+    print(f"运行记录：{result_dir}", flush=True)
+    dotnet = str(ROOT / ".dotnet/dotnet")
+    os.execve(dotnet, [dotnet, "QuantConnect.Lean.Launcher.dll", "--config", f"/proc/self/fd/{fd}"], env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

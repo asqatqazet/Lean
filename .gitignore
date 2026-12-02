@@ -39,6 +39,7 @@
 *.sh
 # Include docker launch scripts for Mac/Linux
 !run_docker.sh
+!/Integrations/Schwab/install.sh
 !research/run_docker_notebook.sh
 
 # QC Config Files:
@@ -281,3 +282,12 @@ Research/Notebooks
 #Docker result files
 Results/
 QuantConnect.Lean.sln.DotSettings
+
+# Local brokerage setup and run outputs
+/.dotnet
+/.lean-python
+/backtests/
+/trading/
+/Integrations/**/bin/
+/Integrations/**/obj/
+__pycache__/

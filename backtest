@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+workspace=$(dirname "$(realpath -- "$0")")
+if (( $# > 1 )); then
+    echo "Usage: $0 [strategy.py]" >&2
+    exit 2
+fi
+
+strategy=$(realpath -e -- "${1:-$workspace/Algorithm.Python/BasicTemplateAlgorithm.py}")
+if [[ ! -f "$strategy" || "$strategy" != *.py ]]; then
+    echo "Expected a Python strategy file: $strategy" >&2
+    exit 2
+fi
+
+name=$(basename -- "$strategy" .py)
+mkdir -p "$workspace/backtests"
+results=$(mktemp -d -- "$workspace/backtests/$name-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+echo "Backtest results: $results"
+
+export PYTHONNET_PYDLL=/usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0
+export PYTHONPATH="$workspace/.lean-python/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+cd "$workspace/Launcher/bin/Debug"
+exec "$workspace/.dotnet/dotnet" QuantConnect.Lean.Launcher.dll \
+    --environment backtesting \
+    --algorithm-language Python \
+    --algorithm-location "$strategy" \
+    --algorithm-type-name "$name" \
+    --results-destination-folder "$results" \
+    --close-automatically true

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>QuantConnect.Brokerages.Longbridge</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LeanBin>$(MSBuildProjectDirectory)/../../Launcher/bin/Debug</LeanBin>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(LeanBin)/QuantConnect.Common.dll" Private="false" />
+    <Reference Include="$(LeanBin)/QuantConnect.Brokerages.dll" Private="false" />
+    <Reference Include="$(LeanBin)/QuantConnect.Configuration.dll" Private="false" />
+    <Reference Include="$(LeanBin)/QuantConnect.Logging.dll" Private="false" />
+    <InternalsVisibleTo Include="Longbridge.OfflineTests" />
+    <Reference Include="$(LeanBin)/Python.Runtime.dll" Private="false" />
+    <Reference Include="$(LeanBin)/NodaTime.dll" Private="false" />
+    <Reference Include="$(LeanBin)/Newtonsoft.Json.dll" Private="false" />
+    <Reference Include="$(LeanBin)/System.ComponentModel.Composition.dll" Private="false" />
+    <None Update="longbridge_feed.py" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Remove="Tests/**/*.cs" />
+  </ItemGroup>
+</Project>
